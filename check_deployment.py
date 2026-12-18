@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -15,6 +16,7 @@ import urllib.request
 from pathlib import Path
 
 from reality_installer import (
+    GEOSITE_PATH, GEOSITE_SHA256, GOOGLE_RULES, GOOGLE_SNIFF, GOOGLE_TAG,
     XRAY_BINARY,
     XRAY_CONFIG_DEFAULT,
     XRAY_VERSION,
@@ -231,6 +233,33 @@ def check_sysctl() -> None:
     report(WARN, "sysctl persistence", "fq/BBR lines not found in the checked sysctl files")
 
 
+def check_routing(config: dict) -> None:
+    outs = config.get("outbounds", [])
+    if any((o.get("settings") or {}).get("domainStrategy") for o in outs
+           if o.get("protocol") == "freedom"):
+        report(WARN, "direct", "deprecated freedom.domainStrategy; migrate to streamSettings.sockopt")
+    rules = config.get("routing", {}).get("rules", [])
+    targets = [o for o in outs if o.get("tag") == GOOGLE_TAG]
+    if not targets and not any(r.get("outboundTag") == GOOGLE_TAG for r in rules):
+        report(INFO, "Google routing", "managed residential route absent")
+        return
+    settings = (targets[0].get("settings") or {}) if targets else {}
+    valid = (len(targets) == 1 and targets[0].get("protocol") == "socks"
+             and all(settings.get(k) for k in ("address", "port", "user", "pass"))
+             and [(o.get("tag"), o.get("protocol")) for o in outs[:2]]
+             == [("direct", "freedom"), ("blocked", "blackhole")]
+             and rules[1:] == GOOGLE_RULES and rules[0].get("outboundTag") == "blocked"
+             and bool(rules[0].get("ip"))
+             and config["inbounds"][0].get("sniffing") == GOOGLE_SNIFF)
+    report(PASS if valid else FAIL, "Google routing",
+           "managed layout matches" if valid else "check guard, order, SOCKS5 and sniffing")
+    try:
+        verified = hashlib.sha256(GEOSITE_PATH.read_bytes()).hexdigest() == GEOSITE_SHA256
+    except OSError:
+        verified = False
+    report(PASS if verified else FAIL, "geosite.dat", "verified" if verified else "missing or changed")
+
+
 def check_service_and_config(config_path: str, offline: bool) -> None:
     active = run_cmd(["systemctl", "is-active", "xray"], check=False)
     if active.returncode == 0 and active.stdout == "active":
@@ -252,6 +281,7 @@ def check_service_and_config(config_path: str, offline: bool) -> None:
     if not inbounds:
         report(FAIL, "config", "no inbounds")
         return
+    check_routing(config)
     inbound = inbounds[0]
     stream = inbound.get("streamSettings") or {}
     reality = stream.get("realitySettings") or {}
@@ -265,10 +295,10 @@ def check_service_and_config(config_path: str, offline: bool) -> None:
     else:
         report(WARN, "transport", f"unexpected network: {stream.get('network')}")
     clients = (inbound.get("settings") or {}).get("clients") or []
-    if clients and clients[0].get("flow") == "xtls-rprx-vision":
+    if clients and all(c.get("flow") == "xtls-rprx-vision" for c in clients):
         report(PASS, "flow", "xtls-rprx-vision")
     else:
-        report(FAIL, "flow", "first client missing xtls-rprx-vision")
+        report(FAIL, "flow", "client missing xtls-rprx-vision")
     target = reality.get("target") or reality.get("dest")
     server_names = reality.get("serverNames") or []
     if target and server_names:

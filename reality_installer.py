@@ -29,7 +29,7 @@ from uuid import UUID, uuid4
 
 XRAY_CONFIG_DEFAULT = "/usr/local/etc/xray/config.json"
 XRAY_BINARY = "/usr/local/bin/xray"
-XRAY_VERSION = "26.10.31"
+XRAY_VERSION = "26.11.9"
 INSTALL_COMMIT = "04e6f3bd9534811ed901a48c47b2c042dd64eb3a"
 INSTALL_SHA256 = "934ecb26ded1089f849ac238d5170f1159fe4b6ca300d4f1e67730bd41fe58cf"
 INSTALL_URL = f"https://raw.githubusercontent.com/XTLS/Xray-install/{INSTALL_COMMIT}/install-release.sh"
@@ -303,7 +303,8 @@ def build_xray_config(
             }],
         },
         "outbounds": [
-            {"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIP"}},
+            {"tag": "direct", "protocol": "freedom",
+             "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}}},
             {"tag": "blocked", "protocol": "blackhole"},
         ],
     }
@@ -557,7 +558,7 @@ def setup_bbr(args, distro_id: str, distro_like: str) -> None:
 def redact_config_secrets(text: str, config) -> str:
     if isinstance(config, dict):
         for key, value in config.items():
-            if key in {"privateKey", "password", "id", "shortIds", "mldsa65Seed"}:
+            if key in {"privateKey", "password", "user", "pass", "id", "shortIds", "mldsa65Seed"}:
                 values = value if isinstance(value, list) else [value]
                 for secret in values:
                     if isinstance(secret, str) and secret:
@@ -662,6 +663,10 @@ def handle_existing_config(path: Path, *, dry_run: bool, assume_yes: bool) -> Pa
         if answer not in {"y", "yes"}:
             raise DeploymentError("aborted by user; existing config kept")
 
+    return backup_config(path)
+
+
+def backup_config(path: Path) -> Path:
     timestamp = datetime.now().strftime("%y%m%d-%H%M%S-%f")
     backup_path = path.with_name(f"{path.name}.{timestamp}")
     fd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -720,9 +725,128 @@ def gather_identity(args) -> tuple[str, str, str, str]:
     return uuid, private_key, public_key, short_id
 
 
+GEOSITE_PATH = Path("/usr/local/share/xray/geosite.dat")
+GEOSITE_URL = ("https://github.com/v2fly/domain-list-community/releases/"
+               "download/20261217204955/dlc.dat")
+GEOSITE_SHA256 = "3d44de8e0e3d55254d16ef8d5bf7517f1eeb642a4ab0b7565660f4d6bb6800a5"
+GOOGLE_TAG = "google-residential"
+GOOGLE_RULES = [
+    {"type": "field", "domain": ["geosite:youtube"], "outboundTag": "direct"},
+    {"type": "field", "domain": ["geosite:google"], "network": "udp",
+     "port": "443", "outboundTag": "blocked"},
+    {"type": "field", "domain": ["geosite:google"], "outboundTag": GOOGLE_TAG},
+]
+GOOGLE_SNIFF = {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}
+
+
+def ensure_geosite(dry_run: bool) -> None:
+    if dry_run:
+        print("[dry-run] verify or install geosite.dat")
+        return
+    if GEOSITE_PATH.exists():
+        if hashlib.sha256(GEOSITE_PATH.read_bytes()).hexdigest() != GEOSITE_SHA256:
+            raise DeploymentError("unrecognized geosite.dat; move it aside before installation")
+        return
+    with urllib.request.urlopen(GEOSITE_URL, timeout=45) as response:
+        data = response.read(16 * 1024 * 1024)
+    if hashlib.sha256(data).hexdigest() != GEOSITE_SHA256:
+        raise DeploymentError("geosite.dat SHA256 mismatch")
+    GEOSITE_PATH.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=GEOSITE_PATH.parent) as stream:
+        stream.write(data)
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o644)
+        os.link(stream.name, GEOSITE_PATH)
+
+
+def read_proxy(dry_run: bool) -> dict:
+    if dry_run:
+        return dict(address="proxy.invalid", port=1080, user="demo", **{"pass": "demo"})
+    if sys.stdin.isatty():
+        import getpass
+        raw = getpass.getpass("SOCKS5 host:port:username:password (hidden): ")
+    else:
+        raw = sys.stdin.readline().strip()
+    try:
+        address, port, user, password = raw.split(":", 3)
+        if not re.fullmatch(r"[a-zA-Z0-9.-]+", address) or not 1 <= int(port) <= 65535:
+            raise ValueError
+        if not all(0 < len(v.encode()) <= 255 and v.isprintable() for v in (user, password)):
+            raise ValueError
+        return {"address": address, "port": int(port), "user": user, "pass": password}
+    except ValueError:
+        raise DeploymentError("invalid SOCKS5 input, expected host:port:username:password") from None
+
+
+def configure_google(config: dict, proxy: dict | None) -> None:
+    # Only modify the installer's own single-inbound layout.
+    inbounds = config.get("inbounds", [])
+    outs = config.get("outbounds", [])
+    rules = config.get("routing", {}).get("rules", [])
+    if (len(inbounds) != 1 or inbounds[0].get("protocol") != "vless"
+            or [(o.get("tag"), o.get("protocol")) for o in outs[:2]]
+            != [("direct", "freedom"), ("blocked", "blackhole")]
+            or not rules or rules[0].get("outboundTag") != "blocked" or not rules[0].get("ip")):
+        raise DeploymentError("expected installer VLESS, direct, blocked and private IP guard")
+    inbound = inbounds[0]
+    managed = (len(outs) == 3 and outs[2].get("tag") == GOOGLE_TAG
+               and rules[1:] == GOOGLE_RULES and inbound.get("sniffing") == GOOGLE_SNIFF)
+    if not managed and (len(outs) != 2 or len(rules) != 1 or "sniffing" in inbound):
+        raise DeploymentError("custom routing or sniffing detected; refusing to overwrite")
+    if outs[0] == {"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIP"}}:
+        del outs[0]["settings"]
+        outs[0]["streamSettings"] = {"sockopt": {"domainStrategy": "UseIP"}}
+    if managed:
+        del outs[2:]
+        del rules[1:]
+        del inbound["sniffing"]
+    if proxy is not None:
+        inbound["sniffing"] = GOOGLE_SNIFF.copy()
+        outs.append({"tag": GOOGLE_TAG, "protocol": "socks", "settings": proxy})
+        rules.extend(GOOGLE_RULES)
+
+
+def update_google(args) -> None:
+    path = Path(XRAY_CONFIG_DEFAULT)
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        raise DeploymentError("expected a regular installed config")
+    original = path.read_bytes()
+    config = json.loads(original)
+    proxy = read_proxy(args.dry_run) if args.google_residential else None
+    configure_google(config, proxy)
+    if proxy:
+        ensure_geosite(args.dry_run)
+    if args.dry_run:
+        print("[dry-run] update routing only, preserving client identities")
+        return
+    user, gid = get_service_identity()
+    if path.read_bytes() != original:
+        raise DeploymentError("config changed during update")
+    if config == json.loads(original):
+        print("[info] routing unchanged")
+        return
+    backup = backup_config(path)
+    write_config(path, config, False, service_user=user, gid=gid)
+    try:
+        run_cmd(["systemctl", "restart", "xray"])
+        time.sleep(2)
+        run_cmd(["systemctl", "is-active", "--quiet", "xray"])
+    except (DeploymentError, OSError, KeyboardInterrupt):
+        write_config(path, original, False, gid=gid)
+        run_cmd(["systemctl", "restart", "xray"])
+        raise DeploymentError(f"restart failed, restored {backup}") from None
+    print("[info] routing updated, xray active")
+
+
 def deploy(args) -> None:
     ensure_root_or_die(args.dry_run)
     validate_options(args)
+    if args.routing_only:
+        if not (args.google_residential or args.disable_google):
+            raise DeploymentError("choose --google-residential or --disable-google")
+        return update_google(args)
+    if args.disable_google:
+        raise DeploymentError("--disable-google requires --routing-only")
     distro_id, distro_like = detect_distro(args)
     check_reality_target(args.server_name, args.dest or f"{args.server_name}:443", args.dry_run)
     config_path = Path(args.config_path)
@@ -753,6 +877,9 @@ def deploy(args) -> None:
         short_id=short_id,
         dest=args.dest,
     )
+    if args.google_residential:
+        configure_google(config, read_proxy(args.dry_run))
+        ensure_geosite(args.dry_run)
     setup_firewall(args, distro_id, distro_like)
     config_replaced = False
     try:
@@ -787,6 +914,9 @@ def deploy(args) -> None:
         inbound["streamSettings"]["realitySettings"].update(
             privateKey="<REDACTED>", shortIds=["<REDACTED>"],
         )
+        for outbound in redacted["outbounds"]:
+            if outbound.get("tag") == GOOGLE_TAG:
+                outbound["settings"] = "<REDACTED>"
         print(json.dumps(redacted, indent=2, ensure_ascii=False))
 
     server_ip = args.server_ip or detect_server_ip(args.dry_run)
@@ -808,6 +938,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Deploy Xray VLESS + Reality + Vision on Linux VPS"
     )
+    parser.add_argument("--routing-only", action="store_true", help="preserve installed clients")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--google-residential", action="store_true", help="read SOCKS5 from prompt/stdin")
+    mode.add_argument("--disable-google", action="store_true", help="remove managed Google routing")
     parser.add_argument("--port", type=int, default=443, help="inbound port")
     parser.add_argument("--ssh-port", type=int, default=22,
                         help="SSH TCP port to allow before enabling an inactive firewall; default 22")

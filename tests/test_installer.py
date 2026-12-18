@@ -225,6 +225,7 @@ class FirewallTests(unittest.TestCase):
         self.assertIn('[dry-run] firewall-cmd --add-port=8443/tcp', output.getvalue())
         self.assertIn('[dry-run] firewall-cmd --permanent --add-port=8443/tcp', output.getvalue())
 
+    @patch.object(installer, "handle_existing_config", lambda *args, **kwargs: None)
     def test_firewall_failure_prevents_config_replacement(self):
         args = build_parser().parse_args(['--dry-run', '--skip-upgrade'])
         with patch.object(installer, 'setup_firewall', side_effect=DeploymentError('firewall failed')), \
@@ -244,6 +245,7 @@ class RunCommandBehaviorTests(unittest.TestCase):
         with self.assertRaises(DeploymentError):
             run_cmd(["definitely-not-a-real-command-123"], check=True)
 
+    @patch.dict("os.environ", {"PATH": "/nonexistent"})
     def test_run_cmd_missing_xray_includes_install_hint(self):
         with self.assertRaisesRegex(DeploymentError, r"install xray first"):
             run_cmd(["xray", "-test", "-config", "/tmp/xray.json"], check=True)
@@ -526,6 +528,7 @@ class RealityKeyExchangeTests(unittest.TestCase):
             installer.check_reality_key_exchange('example.com', 'example.com:443', True)
             ping.assert_not_called()
 
+    @patch.object(installer, "handle_existing_config", lambda *args, **kwargs: None)
     def test_dry_run_adds_only_listener_tcp_rule_and_hides_private_key(self):
         buffer = io.StringIO()
         with redirect_stdout(buffer):

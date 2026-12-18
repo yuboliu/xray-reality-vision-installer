@@ -169,3 +169,16 @@ poetry.toml
 
 # LSP config files
 pyrightconfig.json
+
+# Local runtime material, private profiles and generated backups
+config.json
+config.json.*
+.xray-config-*
+*.pem
+*.key
+*.p12
+*.env
+proxy-list*
+*credentials*.json
+geosite.dat
+geoip.dat
